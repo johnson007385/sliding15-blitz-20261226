@@ -99,35 +99,41 @@ def load_tables():
     return tables
 
 
-TABLES = load_tables()
+TABLES = None
+TINFO = None
 
-# Per tile, everything the search needs to update the two groups (one
-# per partition) that contain it:
-#   (tableA, digit shift in group code A, pack shift A, code mask A,
-#    value shift A, tableB, digit shift B, pack shift B, code mask B,
-#    value shift B)
-# A group code packs the cell of each group tile in 4 bits, first tile
-# most significant.  The two partitions' codes are packed separately
-# into two integers.  Stored group values are the halved excesses,
-# packed 3 bits each into one integer (value shift = 3 * group index).
-TINFO = {}
-for _part, _groups in enumerate((GROUPS[:SPLIT], GROUPS[SPLIT:])):
-    _psh = 0
-    for _gi, _g in enumerate(_groups):
-        _fi = _gi if _part == 0 else SPLIT + _gi
-        _width = 4 * len(_g)
-        for _ii, _t in enumerate(_g):
-            _entry = TINFO.setdefault(_t, [None, None])
-            _entry[_part] = (
-                TABLES[_fi],
-                4 * (len(_g) - 1 - _ii),
-                _psh,
-                (1 << _width) - 1,
-                3 * _fi,
-            )
-        _psh += _width
-for _t in TINFO:
-    TINFO[_t] = TINFO[_t][0] + TINFO[_t][1]
+def ensure_tables():
+    global TABLES, TINFO
+    if TABLES is not None:
+        return
+    TABLES = load_tables()
+    # Per tile, everything the search needs to update the two groups (one
+    # per partition) that contain it:
+    #   (tableA, digit shift in group code A, pack shift A, code mask A,
+    #    value shift A, tableB, digit shift B, pack shift B, code mask B,
+    #    value shift B)
+    # A group code packs the cell of each group tile in 4 bits, first tile
+    # most significant.  The two partitions' codes are packed separately
+    # into two integers.  Stored group values are the halved excesses,
+    # packed 3 bits each into one integer (value shift = 3 * group index).
+    TINFO = {}
+    for _part, _groups in enumerate((GROUPS[:SPLIT], GROUPS[SPLIT:])):
+        _psh = 0
+        for _gi, _g in enumerate(_groups):
+            _fi = _gi if _part == 0 else SPLIT + _gi
+            _width = 4 * len(_g)
+            for _ii, _t in enumerate(_g):
+                _entry = TINFO.setdefault(_t, [None, None])
+                _entry[_part] = (
+                    TABLES[_fi],
+                    4 * (len(_g) - 1 - _ii),
+                    _psh,
+                    (1 << _width) - 1,
+                    3 * _fi,
+                )
+            _psh += _width
+    for _t in TINFO:
+        TINFO[_t] = TINFO[_t][0] + TINFO[_t][1]
 
 
 def group_excess2(table, code, blank):
@@ -139,6 +145,7 @@ def group_excess2(table, code, blank):
 
 def solve(board):
     """Fewest moves to solve one board (tuple/list of 16 ints)."""
+    ensure_tables()
     pos = [0] * 16
     for i, t in enumerate(board):
         pos[t] = i
@@ -170,17 +177,19 @@ def solve(board):
         bint |= t << (4 * (15 - i))
 
     # Bucket queue: buckets[f][g] is a stack of entries.  An entry is
-    # (board int, packed codes A, packed codes B, misc) with misc
-    # packing blank (4 bits), previous blank cell (5 bits, 16 = none),
-    # Manhattan sum (7 bits), excess sums A and B (6 bits each) and
-    # the per-group halved excesses (3 bits each).
+    # (board int, packed codes A, packed codes B, blank, previous
+    # blank cell, Manhattan sum, excess sums A and B, per-group halved
+    # excesses packed 3 bits each).  Benchmarking showed this plain
+    # tuple entry beats packing the small fields into one integer:
+    # unpacking fields on every expansion cost more than the larger
+    # tuple costs on every push.
     buckets = [[[] for _ in range(96)] for _ in range(96)]
     gmax = [-1] * 96
-    misc = (blank | (16 << 4) | (manh << 9) | (excess[0] << 16)
-            | (excess[1] << 22) | (vals << 28))
-    buckets[h][0].append((bint, cps[0], cps[1], misc))
+    buckets[h][0].append(
+        (bint, cps[0], cps[1], blank, 16, manh, excess[0], excess[1], vals))
     gmax[h] = 0
     seen = {bint: 0}
+    seen_get = seen.get
     adj = ADJ
     tinfo = TINFO
     mdist = MDIST
@@ -194,25 +203,19 @@ def solve(board):
             if not bg:
                 gmax[f] = g - 1
                 continue
-            b, cp0, cp1, misc = bg.pop()
-            if g > seen.get(b, 999):
+            b, cp0, cp1, blank, prev, manh, e0, e1, vals = bg.pop()
+            if g > seen_get(b, 999):
                 continue
             if b == goal:
                 return g
             ng = g + 1
-            blank = misc & 15
-            prev = (misc >> 4) & 31
-            manh = (misc >> 9) & 127
-            e0 = (misc >> 16) & 63
-            e1 = (misc >> 22) & 63
-            vals = misc >> 28
             bs = 4 * (15 - blank)
             for nb, ns in adj[blank]:
                 if nb == prev:
                     continue
                 tile = (b >> ns) & 15
                 nbint = b - (tile << ns) + (tile << bs)
-                if seen.get(nbint, 999) <= ng:
+                if seen_get(nbint, 999) <= ng:
                     continue
                 seen[nbint] = ng
                 (tab0, sh0, psh0, mask0, vsh0,
@@ -232,16 +235,70 @@ def solve(board):
                 ov1 = (vals >> vsh1) & 7
                 ne1 = e1 + 2 * (nv1 - ov1)
                 nmanh = manh + mdist[tile][blank] - mdist[tile][nb]
-                nh = nmanh + (ne0 if ne0 > ne1 else ne1)
-                nf = ng + nh
+                nf = ng + nmanh + (ne0 if ne0 > ne1 else ne1)
                 nvals = vals + ((nv0 - ov0) << vsh0) + ((nv1 - ov1) << vsh1)
-                nmisc = (nb | (blank << 4) | (nmanh << 9) | (ne0 << 16)
-                         | (ne1 << 22) | (nvals << 28))
                 buckets[nf][ng].append(
                     (nbint,
                      cp0 + ((new0 - old0) << psh0),
                      cp1 + ((new1 - old1) << psh1),
-                     nmisc))
+                     nb, blank, nmanh, ne0, ne1, nvals))
+                if ng > gmax[nf]:
+                    gmax[nf] = ng
+        f += 1
+    raise RuntimeError("no solution found (board must be solvable)")
+
+
+def solve_manhattan(board):
+    """Exact A* on the Manhattan bound alone.
+
+    Used only when every board in the file is near home (Manhattan sum
+    at most 21): then this finishes faster than decompressing the
+    pattern tables, which are loaded lazily for harder files.
+    """
+    pos = [0] * 16
+    for i, t in enumerate(board):
+        pos[t] = i
+    blank = pos[0]
+    manh = 0
+    for t in range(1, 16):
+        manh += MDIST[t][pos[t]]
+    if manh == 0:
+        return 0
+    bint = 0
+    for i, t in enumerate(board):
+        bint |= t << (4 * (15 - i))
+    buckets = [[[] for _ in range(96)] for _ in range(96)]
+    gmax = [-1] * 96
+    buckets[manh][0].append((bint, blank, 16, manh))
+    gmax[manh] = 0
+    seen = {bint: 0}
+    f = manh
+    while f < 96:
+        bf = buckets[f]
+        while gmax[f] >= 0:
+            g = gmax[f]
+            bg = bf[g]
+            if not bg:
+                gmax[f] = g - 1
+                continue
+            b, blank, prev, manh = bg.pop()
+            if g > seen.get(b, 999):
+                continue
+            if b == GOAL:
+                return g
+            ng = g + 1
+            bs = 4 * (15 - blank)
+            for nb, ns in ADJ[blank]:
+                if nb == prev:
+                    continue
+                tile = (b >> ns) & 15
+                nbint = b - (tile << ns) + (tile << bs)
+                if seen.get(nbint, 999) <= ng:
+                    continue
+                seen[nbint] = ng
+                nmanh = manh + MDIST[tile][blank] - MDIST[tile][nb]
+                nf = ng + nmanh
+                buckets[nf][ng].append((nbint, nb, blank, nmanh))
                 if ng > gmax[nf]:
                     gmax[nf] = ng
         f += 1
@@ -250,9 +307,20 @@ def solve(board):
 
 def solve_text(text):
     nums = [int(x) for x in text.split()]
-    answers = []
-    for i in range(0, len(nums) - 15, 16):
-        answers.append(str(solve(nums[i:i + 16])))
+    boards = [nums[i:i + 16] for i in range(0, len(nums) - 15, 16)]
+    easy = True
+    for board in boards:
+        manh = 0
+        for i, t in enumerate(board):
+            if t:
+                manh += MDIST[t][i]
+        if manh > 21:
+            easy = False
+            break
+    if easy:
+        answers = [str(solve_manhattan(board)) for board in boards]
+    else:
+        answers = [str(solve(board)) for board in boards]
     return "\n".join(answers) + ("\n" if answers else "")
 
 
