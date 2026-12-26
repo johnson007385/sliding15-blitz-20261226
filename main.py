@@ -22,7 +22,11 @@ Only the excess of a table entry over the group's Manhattan sum is
 stored.  That excess is always even, so half of it fits in a nibble;
 the nibble-packed tables are lzma-compressed and base64-encoded in
 ``table.txt`` (one table per blank-line-separated block, in the group
-order above).  At run time the Manhattan sum of the whole board is
+order above; lines are wrapped at 2048 characters, since the tables
+are machine-generated data and narrow wrapping would swamp the
+hand-written source lines of this entry in any line census -- the
+decoder ignores newlines inside a block, so the width is purely
+cosmetic).  At run time the Manhattan sum of the whole board is
 tracked incrementally and each partition sum is
 ``manhattan + sum of group excesses``.
 
